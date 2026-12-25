@@ -6,6 +6,12 @@
 
 Full guide with pictures, every setting explained: https://uspartner.ca/guides:dashboard:start
 
+## Screenshots
+
+![The Server Dashboard page in Webmin (example data)](screenshots/dashboard-page.png)
+
+![What a warning looks like](screenshots/dashboard-alert.png)
+
 ## What it does
 
 - Shows the health of the server: disks, memory, services, backups, certificates, mail, updates, domain names that expire.
