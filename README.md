@@ -2,6 +2,8 @@
 
 **In short:** one page in Webmin that checks your server for you, and shows at the top **only what needs your attention**: a stopped service, a full disk, an old backup, a certificate that ends soon, real errors, mail that did not arrive, updates. Each problem has two buttons: **1. Look** and **2. Fix it**. It can also mail you when something becomes urgent, and when it is fixed.
 
+> **Made with the help of an AI assistant (Claude), then tested by us on our own servers.** Please look it over before you use it on an important server.
+
 Full guide with pictures, every setting explained: https://uspartner.ca/guides:dashboard:start
 
 ## What it does
