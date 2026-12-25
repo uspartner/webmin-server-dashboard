@@ -1,0 +1,15 @@
+white_page=0
+alert_to=
+webmin_url=
+backup_glob=
+backup_hours=26
+disk_watch=80
+disk_bad=90
+mem_watch=90
+cert_watch=25
+cert_bad=14
+mail_queue_watch=5
+unread_glob=/home/*/homes/*/Maildir/new
+domains=
+domain_watch=30
+domain_bad=7

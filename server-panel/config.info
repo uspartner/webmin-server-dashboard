@@ -1,0 +1,18 @@
+line1=What the page looks like,11
+white_page=Page background,1,0-The background of the Webmin theme (dark in night mode),1-White
+line2=Urgent warnings by mail,11
+alert_to=Send a mail to this address when something becomes urgent (red) and when it is fixed (empty = no mail),3,No mail
+webmin_url=Address of this Webmin in that mail (empty = https://the name of the server:10000),3,Automatic
+line3=What to check,11
+backup_glob=Where your backups are: file names with * (several: separate with a space; {host} = the short name of the server; empty = do not check),3,Do not check the backups
+backup_hours=A backup older than this is urgent (hours),0,5
+disk_watch=A disk fuller than this needs your attention (%),0,5
+disk_bad=A disk fuller than this is urgent (%),0,5
+mem_watch=Memory used more than this needs your attention (%),0,5
+cert_watch=A certificate that ends in fewer days than this needs your attention,0,5
+cert_bad=A certificate that ends in fewer days than this is urgent,0,5
+mail_queue_watch=This many mails waiting to leave needs your attention,0,5
+unread_glob=The mailboxes counted as not read yet (folders "new" with *, separate with a space),0,60
+domains=The domain names to watch (separate with a space; empty = the names of the Virtualmin sites of this server),3,The names of the Virtualmin sites
+domain_watch=A domain name that expires in fewer days than this needs your attention,0,5
+domain_bad=A domain name that expires in fewer days than this is urgent,0,5

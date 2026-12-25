@@ -1,0 +1,5 @@
+desc=Server Dashboard
+longdesc=One page with the health of the server and direct buttons to the bots, the errors, the mail and the main services. By USPartner.ca
+category=system
+os_support=*-linux
+version=1.0

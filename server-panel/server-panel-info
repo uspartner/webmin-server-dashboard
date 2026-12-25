@@ -1,0 +1,451 @@
+#!/usr/bin/env python3
+# server-panel-info - Server Dashboard for Webmin, by USPartner.ca (free; guide: https://uspartner.ca/guides/dashboard/start)
+# Reads (never changes) the logs of this server and prints a short summary in JSON for the Webmin page.
+# Use: server-panel-info status | attention | alert | bots | errors | mail | complaints | seen | internet | history
+# seen = the button "I have read these" (the only thing it writes: /var/lib/server-panel/seen.json)
+# alert (every 10 minutes, /etc/cron.d/server-panel-alert) sends one mail to the address of the setting alert_to
+# when the list of urgent (red) problems changes. Empty alert_to = no mail.
+import sys, os, re, json, time, glob, sqlite3, subprocess, collections, email, email.policy, email.header
+
+NOW = time.time(); SINCE = NOW - 86400
+# "I have read these" button (seen): the yellow lines to READ (failed mails, answers, unread mails) only show what came after it.
+# Red (urgent) lines are never hidden.
+SEEN = '/var/lib/server-panel/seen.json'
+def seen_time():
+    try: return float(json.load(open(SEEN)).get('time', 0))
+    except Exception: return 0
+def seen():
+    os.makedirs(os.path.dirname(SEEN), exist_ok=True)
+    with open(SEEN + '.tmp', 'w') as fh: json.dump({'time': NOW}, fh)
+    os.replace(SEEN + '.tmp', SEEN)
+    return {'seen': time.strftime('%Y-%m-%d %H:%M', time.localtime(NOW))}
+def iso_t(l):
+    try:
+        import datetime
+        return datetime.datetime.strptime(l.split()[0], '%Y-%m-%dT%H:%M:%S%z').timestamp()
+    except Exception: return NOW
+
+# ---------- the settings: Webmin -> Server Dashboard -> the gear icon (Module Config), saved in /etc/webmin/server-panel/config
+CONF = '/etc/webmin/server-panel/config'
+DEFAULTS = {'alert_to': '', 'backup_glob': '', 'backup_hours': '26', 'disk_watch': '80', 'disk_bad': '90', 'mem_watch': '90',
+            'cert_watch': '25', 'cert_bad': '14', 'mail_queue_watch': '5', 'unread_glob': '/home/*/homes/*/Maildir/new',
+            'webmin_url': '', 'domains': '', 'domain_watch': '30', 'domain_bad': '7'}
+def read_conf():
+    c = dict(DEFAULTS)
+    try:
+        for l in open(CONF, encoding='utf-8', errors='replace'):
+            if '=' in l and not l.lstrip().startswith('#'):
+                k, v = l.rstrip('\n').split('=', 1)
+                if k.strip() in c: c[k.strip()] = v.strip()
+    except OSError: pass
+    return c
+C = read_conf()
+def ci(k):
+    try: return int(C[k])
+    except ValueError: return int(DEFAULTS[k])
+SHORT = os.uname()[1].split('.')[0]
+def run(cmd, t=60):
+    try: return subprocess.run(cmd, capture_output=True, text=True, timeout=t).stdout
+    except Exception: return ''
+
+def recent_files(patterns):
+    out = []
+    for p in patterns:
+        for f in glob.glob(p):
+            if not f.endswith('.gz') and os.path.isfile(f) and os.path.getmtime(f) >= SINCE: out.append(f)
+    return sorted(set(out))
+
+# ---------- status: the health of the server in one look
+def status():
+    o = {'host': os.uname()[1]}
+    try: o['uptime_days'] = round(float(open('/proc/uptime').read().split()[0]) / 86400, 1)
+    except Exception: o['uptime_days'] = None
+    try: o['load'] = open('/proc/loadavg').read().split()[:3]; o['cpus'] = os.cpu_count()
+    except Exception: o['load'] = []
+    try:
+        m = dict((l.split(':')[0], int(l.split()[1])) for l in open('/proc/meminfo'))
+        o['mem_used_pct'] = round(100 - 100.0 * m['MemAvailable'] / m['MemTotal']); o['mem_gb'] = round(m['MemTotal'] / 1048576, 1)
+    except Exception: o['mem_used_pct'] = None
+    o['disks'] = []
+    for l in run(['df', '-P', '-x', 'tmpfs', '-x', 'devtmpfs', '-x', 'overlay', '-x', 'squashfs']).splitlines()[1:]:
+        p = l.split()
+        if len(p) >= 6 and p[0].startswith('/dev/'): o['disks'].append({'mount': p[5], 'used_pct': int(p[4].rstrip('%')), 'size_gb': round(int(p[1]) / 1048576)})
+    o['backup_checked'] = bool(C['backup_glob'])
+    b = sorted([f for g in C['backup_glob'].replace('{host}', SHORT).split() for f in glob.glob(g)], key=os.path.getmtime) if C['backup_glob'] else []
+    o['last_backup'] = {'file': os.path.basename(b[-1]), 'hours_ago': round((NOW - os.path.getmtime(b[-1])) / 3600, 1)} if b else None
+    failed = [l.split()[0] for l in run(['systemctl', '--failed', '--no-legend', '--plain']).splitlines() if l.strip()]
+    o['failed_services'] = failed
+    q = run(['postqueue', '-j']); o['mail_queue'] = len([l for l in q.splitlines() if l.strip()])
+    up = run(['apt-get', '-s', '-o', 'Debug::NoLocking=1', 'upgrade'], 120)
+    o['updates'] = len(re.findall(r'^Inst ', up, re.M)); o['security_updates'] = len(re.findall(r'^Inst .*[Ss]ecurity', up, re.M))
+    o['reboot_needed'] = os.path.exists('/var/run/reboot-required')
+    return o
+
+# ---------- bots: what the bad machines did in the last 24 hours
+JW = {'usp-secret': 'asked for a secret file (blocked forever at the first try)', 'usp-webscan':'looked for hidden files (.env, backups, web shells)', 'webscan': 'looked for hidden files (.env, backups, web shells)',
+      'apache-noscript': 'asked for PHP scripts that do not exist', 'apache-auth': 'tried to read protected files (.htpasswd, .env)',
+      'apache-botsearch': 'searched for weak web programs', 'apache-badbots': 'known bad robot', 'postfix': 'abused the mail server',
+      'postfix-sasl': 'guessed mail passwords', 'dovecot': 'guessed mailbox passwords', 'sshd': 'guessed SSH passwords',
+      'webmin-auth': 'guessed the Webmin password', 'wordpress': 'guessed WordPress passwords', 'recidive': 'came back after a block (blocked longer)'}
+def bots():
+    o = {}
+    try:
+        c = sqlite3.connect('file:/var/lib/fail2ban/fail2ban.sqlite3?mode=ro', uri=True)
+        bans = list(c.execute('select jail, ip, timeofban from bans where timeofban > ?', (SINCE,)))
+    except Exception: bans = []
+    o['blocks'] = len(bans); o['machines'] = len(set(b[1] for b in bans))
+    o['what'] = [[n, JW.get(j, j)] for j, n in collections.Counter(b[0] for b in bans).most_common()]
+    hours = collections.Counter(int(time.strftime('%H', time.localtime(b[2]))) for b in bans)
+    o['hours'] = [hours.get(h, 0) for h in range(24)]
+    now_blocked = 0; forever = 0
+    st = run(['fail2ban-client', 'status'], 20); m = re.search(r'Jail list:\s*(.*)', st)
+    for j in (m.group(1).replace(' ', '').split(',') if m else []):
+        mm = re.search(r'Currently banned:\s*(\d+)', run(['fail2ban-client', 'status', j], 20))
+        k = int(mm.group(1)) if mm else 0
+        now_blocked += k
+        # a jail with bantime -1 blocks forever (usp-secret: one try for a secret file)
+        if k and run(['fail2ban-client', 'get', j, 'bantime'], 20).strip() == '-1': forever += k
+    o['blocked_now'] = now_blocked; o['blocked_forever'] = forever
+    banned = set(b[1] for b in bans)
+    pat = re.compile(r'^(\S+) \S+ \S+ \[(\d+/\w+/\d+:\d+:\d+:\d+) [-+]\d+\] "(\S+) (\S+)[^"]*" (\d{3}) ')
+    reqs = bot = 0; paths = collections.Counter(); codes = collections.Counter(); per_ip = collections.Counter()
+    for f in recent_files(['/var/log/apache2/*access*log', '/var/log/apache2/*access*log.1', '/var/log/virtualmin/*_access_log', '/var/log/virtualmin/*_access_log.1', '/var/log/nginx/*access*log']):
+        try: fh = open(f, errors='replace')
+        except OSError: continue
+        for l in fh:
+            m = pat.match(l)
+            if not m: continue
+            try: t = time.mktime(time.strptime(m.group(2), '%d/%b/%Y:%H:%M:%S'))
+            except ValueError: continue
+            if t < SINCE: continue
+            reqs += 1
+            if m.group(1) in banned:
+                bot += 1; paths[m.group(4).split('?')[0][:90]] += 1; codes[m.group(5)] += 1; per_ip[m.group(1)] += 1
+    o['visits'] = reqs; o['bot_visits'] = bot
+    o['asked'] = [[n, p] for p, n in paths.most_common(12)]; o['answers'] = [[c2, n] for c2, n in codes.most_common()]
+    o['top'] = [[n, ip] for ip, n in per_ip.most_common(8)]
+    lf = '/etc/report-bad-bots.conf'; logf = '/var/log/report-bad-bots.log'
+    try:
+        for l in open(lf):
+            mm = re.match(r'\s*log_file\s*=\s*(\S+)', l)
+            if mm: logf = mm.group(1)
+    except OSError: pass
+    try: o['reports'] = [re.sub(r'^.*? SENT (\S+) to=(\S+) ips=(.*)$', r'\1 to \2: \3', l.strip()) for l in open(logf) if ' SENT ' in l and l[:10] == time.strftime('%Y-%m-%d')]
+    except OSError: o['reports'] = []
+    return o
+
+# ---------- errors: what went wrong in the last 24 hours
+NOISE = re.compile(r'AH01630|AH01071|Primary script unknown|AH01276|AH00128|File does not exist|AH01797|AH10244|script not found or unable to stat|script .* not found or unable to stat|AH10508|AH02430|client denied|remote 127\.0\.0\.1:\d+\] AH02032')
+def errors():
+    o = {'files': []}
+    for f in recent_files(['/var/log/apache2/error.log', '/var/log/virtualmin/*_error_log', '/var/log/nginx/error.log']):
+        real, noise = [], 0
+        try:
+            for l in open(f, errors='replace'):
+                m = re.match(r'\[\w{3} (\w{3} +\d+ \d+:\d+:\d+)(?:\.\d+)? (\d{4})\]', l)
+                if not m: continue
+                try: t = time.mktime(time.strptime(m.group(1) + ' ' + m.group(2), '%b %d %H:%M:%S %Y'))
+                except ValueError: continue
+                if t < SINCE or not re.search(r':(error|crit|alert|emerg|warn)\]', l): continue
+                if NOISE.search(l): noise += 1
+                else: real.append(l.strip()[:400])
+        except OSError: continue
+        o['files'].append({'file': f, 'real': len(real), 'bots': noise, 'last': real[-15:]})
+    j = run(['journalctl', '-p', 'err', '--since', '24 hours ago', '-q', '--no-pager', '-o', 'short-iso'], 60).splitlines()
+    o['system'] = len(j); o['system_last'] = [l[:400] for l in j[-25:]]
+    mj = run(['journalctl', '--since', '24 hours ago', '-q', '--no-pager', '-o', 'short-iso', '-t', 'postfix/smtp', '-t', 'postfix/smtpd', '-t', 'postfix/local',
+              '-t', 'postfix/cleanup', '-t', 'postfix/qmgr', '-t', 'postfix/pipe', '-t', 'dovecot'], 60).splitlines()
+    # real = our own mail did not arrive, or the mail server itself broke; the rest is strangers knocking badly (only counted)
+    real = [l for l in mj if re.search(r'status=bounced|status=deferred|fatal:|panic:', l)]
+    noise = [l for l in mj if re.search(r'warning:|error:', l) and l not in real]
+    o['mail_t'] = [iso_t(l) for l in real]
+    o['mail'] = len(real); o['mail_noise'] = len(noise); o['mail_last'] = [l[:400] for l in real[-15:]]
+    return o
+
+# ---------- mail: what arrived in the mailboxes in the last 24 hours
+def dec(h):
+    try: s = str(email.header.make_header(email.header.decode_header(str(h or ''))))
+    except Exception: s = str(h or '')
+    return ' '.join(s.split())
+
+# ---------- complaints: the abuse reports we sent (Report Bad Bots) and the answers
+def complaints():
+    conf = {'state_dir': '/var/lib/report-bad-bots'}
+    try:
+        for l in open('/etc/report-bad-bots.conf', encoding='utf-8'):
+            l = l.split('#', 1)[0]
+            if '=' in l: k, v = l.split('=', 1); conf[k.strip()] = v.strip()
+    except OSError: return {'installed': False}
+    try: s = json.load(open(os.path.join(conf['state_dir'], 'state.json')))
+    except Exception: s = {'reports': [], 'replies': []}
+    sent_dir = os.path.join(conf['state_dir'], 'sent')
+    reps = []
+    for r in reversed(s.get('reports', [])[-60:]):
+        reps.append({'date': time.strftime('%Y-%m-%d %H:%M', time.localtime(r.get('date', 0))), 'tag': r.get('tag', ''), 'to': ', '.join(r.get('to', [])),
+                     'ips': ' '.join(r.get('ips', [])), 'followup': bool(r.get('followup')), 'answered': bool(r.get('answered')),
+                     'copy': os.path.isfile(os.path.join(sent_dir, re.sub(r'[^A-Za-z0-9_.-]', '_', r.get('tag', '')) + '.eml'))})
+    ans = [{'date': a.get('date', ''), 'tag': a.get('tag', ''), 'from': a.get('from', ''), 'subject': ' '.join(str(a.get('subject', '')).split()), 'bounce': bool(a.get('bounce'))}
+           for a in reversed(s.get('replies', [])[-40:])]
+    tot = len(s.get('reports', [])); answered = sum(1 for r in s.get('reports', []) if r.get('answered'))
+    today = time.strftime('%Y-%m-%d')
+    return {'installed': True, 'mode': conf.get('mode', 'test'), 'total': tot, 'answered': answered,
+            'today': sum(1 for r in reps if r['date'].startswith(today)), 'reports': reps, 'answers': ans}
+def mail():
+    o = {'boxes': []}
+    boxes = sorted(set(glob.glob('/home/*/homes/*/Maildir') + glob.glob('/home/*/Maildir') + glob.glob('/root/Maildir')))
+    for b in boxes:
+        who = b.replace('/Maildir', '').replace('/home/', '').replace('/homes/', ' / ')
+        items = []; unread = 0; spam = 0
+        for sub, folder in (('new', ''), ('cur', ''), ('.Junk/new', 'spam'), ('.Junk/cur', 'spam'), ('.spam/new', 'spam'), ('.spam/cur', 'spam')):
+            d = os.path.join(b, sub)
+            if not os.path.isdir(d): continue
+            for fn in os.listdir(d):
+                p = os.path.join(d, fn)
+                try: t = os.path.getmtime(p)
+                except OSError: continue
+                if sub.endswith('new') and not folder: unread += 1
+                if t < SINCE: continue
+                if folder: spam += 1; continue
+                items.append((t, p))
+        items.sort(reverse=True); last = []
+        for t, p in items[:15]:
+            try:
+                with open(p, 'rb') as fh: m = email.message_from_binary_file(fh, policy=email.policy.compat32)
+                last.append([time.strftime('%Y-%m-%d %H:%M', time.localtime(t)), dec(m.get('From'))[:120], dec(m.get('Subject'))[:160]])
+            except Exception: pass
+        o['boxes'].append({'box': who, 'path': b, 'day': len(items), 'unread': unread, 'spam': spam, 'last': last})
+    mj = run(['journalctl', '--since', '24 hours ago', '-q', '--no-pager', '-o', 'cat', '-t', 'postfix/smtpd', '-t', 'postfix/smtp', '-t', 'postfix/local', '-t', 'postfix/pipe', '-t', 'postfix/virtual'], 60)
+    o['delivered_here'] = len(re.findall(r'status=sent \(delivered', mj)) + len(re.findall(r'relay=(?:local|dovecot|virtual)\S* .*status=sent', mj))
+    o['sent_out'] = len(re.findall(r'relay=(?!local|dovecot|virtual)[^,]*\[[\d.]+\]:\d+.*status=sent', mj))
+    o['refused'] = len(re.findall(r'NOQUEUE: reject', mj))
+    o['bounced'] = len(re.findall(r'status=bounced', mj)); o['deferred'] = len(re.findall(r'status=deferred', mj))
+    o['queue'] = len([l for l in run(['postqueue', '-j']).splitlines() if l.strip()])
+    return o
+
+# ---------- internet: how much the line is used (vnstat) and each site (Virtualmin bandwidth counting)
+def internet():
+    o = {'line': None, 'sites': []}
+    try:
+        j = json.loads(run(['vnstat', '--json', 'd', '2'], 20))
+        ifs = [i for i in j.get('interfaces', []) if i.get('traffic', {}).get('day')] or j.get('interfaces', [])
+        if ifs:
+            i = max(ifs, key=lambda x: x.get('traffic', {}).get('total', {}).get('tx', 0) + x.get('traffic', {}).get('total', {}).get('rx', 0))
+            days = i['traffic'].get('day', [])
+            m = json.loads(run(['vnstat', '--json', 'm', '1', '-i', i['name']], 20))
+            mon = (m['interfaces'][0]['traffic'].get('month') or [{}])[-1] if m.get('interfaces') else {}
+            o['line'] = {'name': i['name'], 'since': '%(year)d-%(month)02d-%(day)02d' % i['created']['date'],
+                         'today': days[-1] if days else {}, 'yesterday': days[-2] if len(days) > 1 else {}, 'month': mon}
+    except Exception: pass
+    today = int(NOW // 86400); names = {}
+    for f in glob.glob('/etc/webmin/virtual-server/domains/*'):
+        try:
+            for l in open(f, errors='replace'):
+                if l.startswith('dom='): names[os.path.basename(f)] = l.strip()[4:]; break
+        except OSError: pass
+    for f in glob.glob('/var/webmin/modules/virtual-server/bandwidth/*'):
+        did = os.path.basename(f)
+        if did not in names: continue
+        per = collections.Counter()
+        try:
+            for l in open(f, errors='replace'):
+                m = re.match(r'(web|mail|ftp)_(\d+)=(\d+)', l)
+                if m: per[int(m.group(2))] += int(m.group(3))
+        except OSError: continue
+        o['sites'].append({'site': names[did], 'today': per.get(today, 0), 'yesterday': per.get(today - 1, 0),
+                           'days30': sum(v for k, v in per.items() if k > today - 30)})
+    o['sites'].sort(key=lambda x: -x['days30'])
+    return o
+
+# ---------- history: the last changes recorded by Site History (usp-site-history, /root/SiteHistory)
+def history():
+    o = {'installed': os.path.isdir('/root/SiteHistory'), 'sites': []}
+    for r in sorted(glob.glob('/root/SiteHistory/*.git')):
+        g = ['git', '-c', 'safe.directory=*', '-c', 'core.quotepath=off', '--git-dir=' + r]
+        cnt = run(g + ['rev-list', '--count', 'HEAD'], 20).strip()
+        recs = []
+        cur = None
+        for l in run(g + ['log', '-15', '--format=@@%h|%s', '--name-status'], 30).splitlines():
+            if l.startswith('@@'):
+                h, s = l[2:].split('|', 1); cur = {'id': h, 'what': s, 'files': [], 'more': 0}; recs.append(cur)
+            elif l.strip() and cur is not None:
+                if len(cur['files']) < 12:
+                    p = l.split('\t'); cur['files'].append([{'A': 'new', 'M': 'changed', 'D': 'deleted'}.get(p[0][:1], p[0]), p[-1][:120]])
+                else: cur['more'] += 1
+        o['sites'].append({'site': os.path.basename(r)[:-4], 'records': int(cnt) if cnt.isdigit() else 0, 'last': recs})
+    return o
+
+# ---------- domain names: when they expire (whois, asked once a day, kept in /var/lib/server-panel/domains.json)
+DOMCACHE = '/var/lib/server-panel/domains.json'
+def domain_list():
+    if C.get('domains', '').strip(): return sorted(set(C['domains'].split()))
+    out = set()
+    for d in run(['virtualmin', 'list-domains', '--name-only'], 30).split():
+        if d.endswith('.test') or d.endswith('.local') or '.' not in d: continue
+        out.add('.'.join(d.split('.')[-2:]))
+    return sorted(out)
+def domains():
+    try: cache = json.load(open(DOMCACHE))
+    except Exception: cache = {}
+    out = []; changed = False
+    for d in domain_list():
+        c = cache.get(d, {})
+        if NOW - c.get('checked', 0) > 86400:
+            t = run(['whois', d], 25)
+            m = re.search(r'(?:Registry Expiry Date|Registrar Registration Expiration Date|Expiry Date|Expiration Date|paid-till|Expires On)\s*:\s*(\d{4}-\d{2}-\d{2})', t, re.I)
+            if m: c = {'expires': m.group(1), 'checked': NOW}; changed = True
+            elif not c: c = {'expires': '', 'checked': NOW - 86400 + 3600}; changed = True   # try again in 1 hour
+        days = None
+        if c.get('expires'):
+            try: days = int((time.mktime(time.strptime(c['expires'], '%Y-%m-%d')) - NOW) // 86400)
+            except ValueError: pass
+        cache[d] = c; out.append({'domain': d, 'expires': c.get('expires', ''), 'days': days})
+    if changed:
+        try:
+            os.makedirs(os.path.dirname(DOMCACHE), exist_ok=True)
+            with open(DOMCACHE + '.tmp', 'w') as fh: json.dump(cache, fh)
+            os.replace(DOMCACHE + '.tmp', DOMCACHE)
+        except OSError: pass
+    return out
+
+# ---------- attention: only the things that need a person to look (red = now, orange = soon)
+def certs():
+    out = []
+    files = set(glob.glob('/etc/letsencrypt/live/*/cert.pem') + glob.glob('/home/*/ssl.cert') + glob.glob('/home/*/ssl.combined'))
+    seen = set()
+    for f in sorted(files):
+        t = run(['openssl', 'x509', '-noout', '-enddate', '-subject', '-in', f], 10)
+        m = re.search(r'notAfter=(.*)', t); n = re.search(r'CN\s*=\s*([^\s,/]+)', t)
+        if not m: continue
+        try: end = time.mktime(time.strptime(m.group(1).strip().replace(' GMT', ''), '%b %d %H:%M:%S %Y'))
+        except ValueError: continue
+        name = n.group(1) if n else f
+        if name in seen: continue
+        seen.add(name); out.append({'name': name, 'days': int((end - NOW) / 86400), 'file': f})
+    return out
+
+def attention():
+    a = []
+    # look = our page with the details; fix = [Webmin page, what you do there]
+    def add(level, text, look='', fix=None): a.append({'level': level, 'text': text, 'look': look, 'fix': fix or []})
+    s = status()
+    if os.environ.get('SP_TEST_RED'): add('bad', 'TEST (you can ignore it): ' + os.environ['SP_TEST_RED'][:80], 'view.cgi?what=errors')
+    for x in s['failed_services']:
+        add('bad', 'The service %s stopped with an error' % x, 'logviewer/', ['init/', 'Services: click %s, then Start (or Restart)' % x])
+    for d in s['disks']:
+        if d['used_pct'] >= ci('disk_watch'):
+            add('bad' if d['used_pct'] >= ci('disk_bad') else 'watch', 'Disk %s is %d %% full' % (d['mount'], d['used_pct']), 'mount/',
+                ['updown/', 'remove old files you do not need (old backups, big logs)'])
+    if s.get('mem_used_pct') is not None and s['mem_used_pct'] >= ci('mem_watch'):
+        add('watch', 'Memory is %d %% used' % s['mem_used_pct'], 'proc/', ['init/', 'restart the program that uses the most memory'])
+    try:
+        if float(s['load'][0]) >= (s.get('cpus') or 1):
+            add('watch', 'The server is overloaded (work load %s)' % s['load'][0], 'proc/', ['view.cgi?what=bots', 'check if bots are flooding the server'])
+    except Exception: pass
+    b = s.get('last_backup')
+    if not s['backup_checked']: pass
+    elif not b: add('bad', 'No backup found (%s)' % C['backup_glob'], 'cron/', ['cron/', 'Scheduled Tasks: check that the nightly backup task is there and on'])
+    elif b['hours_ago'] > ci('backup_hours'): add('bad', 'The last backup is %d hours old' % b['hours_ago'], 'cron/', ['cron/', 'Scheduled Tasks: check the nightly backup task, run it once by hand'])
+    if s['security_updates']:
+        add('watch', '%d security updates are waiting' % s['security_updates'], 'package-updates/', ['package-updates/', 'Software Updates: click Update Selected Packages'])
+    if s['reboot_needed']:
+        add('watch', 'A restart is needed after an update (choose a quiet moment)', '', ['init/', 'Bootup and Shutdown: Reboot System, at a quiet moment'])
+    if s['mail_queue'] >= ci('mail_queue_watch'):
+        add('watch', '%d mails are waiting to leave' % s['mail_queue'], 'postfix/mailq.cgi', ['postfix/mailq.cgi', 'Mail Queue: Flush Queue, or delete the junk ones'])
+    for c in certs():
+        fx = ['virtual-server/', 'Virtualmin: choose %s, then Manage SSL Certificate, Let\'s Encrypt, Request Certificate' % c['name']]
+        if c['days'] < 0: add('bad', 'The certificate of %s has EXPIRED' % c['name'], '', fx)
+        elif c['days'] < ci('cert_bad'): add('bad', 'The certificate of %s ends in %d days' % (c['name'], c['days']), '', fx)
+        elif c['days'] < ci('cert_watch'): add('watch', 'The certificate of %s ends in %d days' % (c['name'], c['days']), '', fx)
+    for dm in domains():
+        if dm['days'] is None: continue
+        fx = ['', 'renew %s at your registrar (the company where you bought the name)' % dm['domain']]
+        if dm['days'] < 0: add('bad', 'The domain name %s has EXPIRED (%s)' % (dm['domain'], dm['expires']), '', fx)
+        elif dm['days'] < ci('domain_bad'): add('bad', 'The domain name %s expires in %d days (%s)' % (dm['domain'], dm['days'], dm['expires']), '', fx)
+        elif dm['days'] < ci('domain_watch'): add('watch', 'The domain name %s expires in %d days (%s)' % (dm['domain'], dm['days'], dm['expires']), '', fx)
+    for dev in sorted(glob.glob('/dev/sd[a-z]') + glob.glob('/dev/nvme[0-9]n1')):
+        h = run(['smartctl', '-H', dev], 30)
+        if re.search(r'FAILED|FAILING', h):
+            add('bad', 'The disk %s says it is failing: replace it soon' % dev, 'mount/', ['backup-config/', 'make sure the backups are fresh, then plan the new disk'])
+    e = errors()
+    real = sum(f['real'] for f in e['files'])
+    if real: add('watch', '%d real web site errors in 24 hours' % real, 'view.cgi?what=errors', ['virtual-server/', 'Virtualmin: the web site named in the error'])
+    if e['system']: add('watch', '%d system errors in 24 hours' % e['system'], 'view.cgi?what=errors', ['init/', 'Services: restart the service named in the error'])
+    ST = max(SINCE, seen_time())
+    def addr(text, look, fix): a.append({'level': 'watch', 'text': text, 'look': look, 'fix': fix, 'read': 1})
+    mnew = len([t for t in e.get('mail_t', []) if t >= ST])
+    if mnew: addr('%d mails did not arrive or are delayed (24 hours)' % mnew, 'view.cgi?what=errors', ['postfix/mailq.cgi', 'Mail Queue: see what is still waiting'])
+    c = complaints()
+    import email.utils
+    def when(x):
+        try: return email.utils.parsedate_to_datetime(str(x['date'])).timestamp()
+        except Exception: return NOW if str(x['date']).startswith(time.strftime('%Y-%m-%d')) else 0
+    def recent(x): return when(x) >= SINCE
+    if c.get('installed'):
+        new = [x for x in c['answers'] if when(x) >= ST and not x['bounce']]
+        if new: addr('%d answers to our complaints in 24 hours' % len(new), 'view.cgi?what=complaints', ['report-bad-bots/', 'Report Bad Bots: read them (blue report numbers)'])
+        bnc = [x for x in c['answers'] if when(x) >= ST and x['bounce']]
+        if bnc: addr('%d complaint letters could not be delivered (24 hours)' % len(bnc), 'view.cgi?what=complaints', ['report-bad-bots/', 'Report Bad Bots: the address of that provider'])
+    unread = 0; unread_new = 0
+    for bx in sorted(set(f for g in C['unread_glob'].split() for f in glob.glob(g))):
+        try:
+            for f in os.listdir(bx):
+                t = os.path.getmtime(os.path.join(bx, f))
+                if t >= SINCE: unread += 1
+                if t >= ST: unread_new += 1
+        except OSError: pass
+    if unread_new: addr('%d new mails not read yet (24 hours)' % unread_new, 'view.cgi?what=mail', ['mailboxes/', 'Read Mail: open the support mailbox'])
+    # the numbers shown on the buttons (24 hours)
+    bt = bots(); ml = mail()
+    wl = 0
+    try:
+        for l in open('/var/webmin/webmin.log', errors='replace'):
+            try:
+                if float(l.split('.', 1)[0]) >= SINCE: wl += 1
+            except ValueError: pass
+    except OSError: pass
+    reps24 = 0; ans24 = 0
+    if c.get('installed'):
+        reps24 = sum(1 for r in c['reports'] if time.mktime(time.strptime(r['date'], '%Y-%m-%d %H:%M')) >= SINCE)
+        ans24 = len([x for x in c['answers'] if recent(x)])
+    n = {'bots': bt['blocks'], 'blocked_now': bt['blocked_now'], 'blocked_forever': bt.get('blocked_forever', 0), 'reports': reps24, 'answers': ans24,
+         'web_errors': real, 'system_errors': e['system'], 'mail_failed': e['mail'],
+         'mail_new': sum(b['day'] for b in ml['boxes']), 'mail_unread': unread, 'spam': sum(b['spam'] for b in ml['boxes']),
+         'queue': s['mail_queue'], 'updates': s['updates'], 'failed': len(s['failed_services']), 'webmin_actions': wl}
+    return {'host': s['host'], 'items': a, 'status': s, 'counts': n}
+
+# ---------- alert: when the URGENT (red) list changes, one mail to alert_to (URGENT, or All clear when it is fixed)
+def alert():
+    import hashlib, email.message, email.utils
+    if not C['alert_to']: return {'mail': 'off (the setting alert_to is empty)'}
+    st_dir = '/var/lib/server-panel'; os.makedirs(st_dir, mode=0o700, exist_ok=True)
+    sf = os.path.join(st_dir, 'alert.json')
+    try: old = json.load(open(sf))
+    except Exception: old = {'sig': '', 'red': []}
+    at = attention(); host = at['host']; short = SHORT
+    red = sorted(i['text'] for i in at['items'] if i['level'] == 'bad')
+    sig = hashlib.sha256('\n'.join(red).encode()).hexdigest()[:16]
+    if sig == old.get('sig'): return {'host': host, 'red': red, 'mail': 'no change'}
+    if not red and not old.get('red'):
+        json.dump({'sig': sig, 'red': red, 'time': int(NOW)}, open(sf, 'w')); return {'host': host, 'red': red, 'mail': 'nothing to say'}
+    m = email.message.EmailMessage()
+    m['From'] = 'Server Dashboard <root@%s>' % host; m['To'] = C['alert_to']
+    m['Date'] = email.utils.formatdate(localtime=True); m['Message-ID'] = email.utils.make_msgid(domain=host)
+    m['X-USP-Server'] = short; m['X-USP-Red'] = str(len(red))
+    url = (C['webmin_url'].rstrip('/') or 'https://%s:10000' % host) + '/server-panel/'
+    if red:
+        m['Subject'] = 'URGENT on %s: %d problem%s (Server Dashboard)' % (short, len(red), '' if len(red) == 1 else 's')
+        body = 'The server %s needs you now:\n\n' % host + ''.join('  - %s\n' % r for r in red)
+    else:
+        m['Subject'] = 'All clear on %s: the urgent problems are gone (Server Dashboard)' % short
+        body = 'The urgent problems of %s are gone:\n\n' % host + ''.join('  - %s (fixed)\n' % r for r in old.get('red', []))
+    body += '\nOpen the Server Dashboard: %s\n(Webmin only opens from our office.)\n\nSent by server-panel-info alert, %s\n' % (url, time.strftime('%Y-%m-%d %H:%M'))
+    m.set_content(body)
+    p = subprocess.run(['/usr/sbin/sendmail', '-t', '-oi', '-f', 'root@%s' % host], input=m.as_bytes(), capture_output=True, timeout=60)
+    if p.returncode == 0: json.dump({'sig': sig, 'red': red, 'time': int(NOW)}, open(sf, 'w'))
+    return {'host': host, 'red': red, 'mail': 'sent' if p.returncode == 0 else 'failed'}
+
+if __name__ == '__main__':
+    what = sys.argv[1] if len(sys.argv) > 1 else ''
+    f = {'status': status, 'bots': bots, 'errors': errors, 'mail': mail, 'complaints': complaints, 'attention': attention, 'alert': alert, 'seen': seen, 'internet': internet, 'history': history, 'domains': lambda: {'domains': domains()}}.get(what)
+    if not f: print('Use: server-panel-info status | attention | alert | bots | errors | mail | complaints | seen | internet | history'); sys.exit(1)
+    print(json.dumps(f()))
